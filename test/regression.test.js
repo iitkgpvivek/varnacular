@@ -1129,7 +1129,7 @@ test('Rasari Google Auth, Cloud Sync & Secure AI Gateway Integration', () => {
 
   // 5. Secure AI Gateway Proxy
   assert(scriptContent.includes('functions/v1/rasari-ai-gateway'), 'evaluateWithGeminiVision must route through rasari-ai-gateway');
-  assert(scriptContent.includes('currentUserSession.access_token'), 'Gateway call must pass user access token');
+  assert(scriptContent.includes('getValidAccessToken(') && scriptContent.includes('currentUserSession?.access_token'), 'Gateway call must pass refreshed user access token');
   assert(scriptContent.includes("DEFAULT_GEMINI_API_KEY = ''"), 'Client API key must remain safe and unexposed');
   assert(scriptContent.includes("BACKUP_GEMINI_API_KEY = ''"), 'Backup client API key must remain safe and unexposed');
 });

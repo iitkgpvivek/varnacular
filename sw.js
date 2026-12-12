@@ -1,4 +1,4 @@
-const APP_VERSION = '4.2.3';
+const APP_VERSION = '4.2.4';
 const CACHE = `rasari-hindi-v${APP_VERSION}`;
 const ASSETS = [
   './',

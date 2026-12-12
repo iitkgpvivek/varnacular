@@ -6115,9 +6115,60 @@ function initSupabaseAuth() {
         logAnalyticsEvent('parent_signed_out', {});
       }
     });
+
+    if (!window._supabaseResumeBound) {
+      window._supabaseResumeBound = true;
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible' && navigator.onLine) {
+          getValidAccessToken(false);
+        }
+      });
+      window.addEventListener('online', () => {
+        getValidAccessToken(false);
+      });
+    }
   } catch (err) {
     console.warn('[Supabase] Init exception:', err);
   }
+}
+
+async function getValidAccessToken(forceRefresh = false) {
+  if (!supabaseClient) return currentUserSession?.access_token || null;
+  try {
+    if (forceRefresh) {
+      const { data, error } = await supabaseClient.auth.refreshSession();
+      if (data && data.session) {
+        currentUserSession = data.session;
+        updateAuthUI();
+        return data.session.access_token;
+      }
+      if (error) {
+        console.warn('[Supabase] refreshSession failed:', error.message);
+        const msg = (error.message || '').toLowerCase();
+        if (msg.includes('invalid') || msg.includes('revoked') || msg.includes('not found') || msg.includes('expired')) {
+          currentUserSession = null;
+          updateAuthUI();
+        }
+      }
+      return null;
+    }
+
+    const { data, error } = await supabaseClient.auth.getSession();
+    if (data && data.session) {
+      currentUserSession = data.session;
+      const expiresAtMs = (data.session.expires_at || 0) * 1000;
+      if (expiresAtMs > 0 && expiresAtMs < Date.now() + 60000) {
+        return await getValidAccessToken(true);
+      }
+      return data.session.access_token;
+    }
+    if (error) {
+      console.warn('[Supabase] getSession failed:', error.message);
+    }
+  } catch (e) {
+    console.warn('[Supabase] Token check exception:', e);
+  }
+  return currentUserSession?.access_token || null;
 }
 
 async function signInWithGoogle() {
@@ -9263,11 +9314,9 @@ Respond ONLY with a JSON object:
     const FAST_MODELS = ['gemini-3.5-flash-lite', 'gemini-flash-lite-latest', 'gemini-3.8-flash'];
 
     // 1. Priority: Secure Supabase Edge Function Gateway (Authenticated Parent AI Gateway)
-    if (currentUserSession && currentUserSession.access_token) {
+    const initialToken = await getValidAccessToken(false);
+    if (initialToken) {
       try {
-        const gwController = new AbortController();
-        const gwTimeoutId = setTimeout(() => gwController.abort(), 12000);
-
         const gwPayload = {
           provider: 'gemini',
           model: 'gemini-flash-lite-latest',
@@ -9278,28 +9327,44 @@ Respond ONLY with a JSON object:
           generationConfig: payload.generationConfig
         };
 
-        const gwRes = await fetch('https://lqllutoeidiwfxdkuezd.supabase.co/functions/v1/rasari-ai-gateway', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'apikey': SUPABASE_ANON_KEY,
-            'Authorization': 'Bearer ' + currentUserSession.access_token
-          },
-          body: JSON.stringify(gwPayload),
-          signal: gwController.signal
-        });
-        clearTimeout(gwTimeoutId);
+        let token = initialToken;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const gwController = new AbortController();
+          const gwTimeoutId = setTimeout(() => gwController.abort(), 12000);
 
-        if (gwRes.ok) {
-          const rawData = await gwRes.json();
-          if (rawData && rawData.ok === false) {
-            console.warn('[AI Gateway] Upstream error:', rawData);
-            lastErrorReason = (rawData && rawData.error) ? `Gateway: ${rawData.error}` : 'Gateway Upstream Error';
-          } else {
-            response = rawData;
-            chosenModel = (rawData && rawData.model) ? `${rawData.model} (Edge Gateway)` : 'gemini (Edge Gateway)';
+          const gwRes = await fetch('https://lqllutoeidiwfxdkuezd.supabase.co/functions/v1/rasari-ai-gateway', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'apikey': SUPABASE_ANON_KEY,
+              'Authorization': 'Bearer ' + token
+            },
+            body: JSON.stringify(gwPayload),
+            signal: gwController.signal
+          });
+          clearTimeout(gwTimeoutId);
+
+          if (gwRes.ok) {
+            const rawData = await gwRes.json();
+            if (rawData && rawData.ok === false) {
+              console.warn('[AI Gateway] Upstream error:', rawData);
+              lastErrorReason = (rawData && rawData.error) ? `Gateway: ${rawData.error}` : 'Gateway Upstream Error';
+            } else {
+              response = rawData;
+              chosenModel = (rawData && rawData.model) ? `${rawData.model} (Edge Gateway)` : 'gemini (Edge Gateway)';
+            }
+            break;
           }
-        } else {
+
+          if (gwRes.status === 401 && attempt === 0) {
+            console.warn('[AI Gateway] 401 received, attempting session refresh...');
+            const refreshed = await getValidAccessToken(true);
+            if (refreshed) {
+              token = refreshed;
+              continue;
+            }
+          }
+
           let errDetail = '';
           try {
             const errJson = await gwRes.json();
@@ -9307,8 +9372,11 @@ Respond ONLY with a JSON object:
           } catch (_) {}
           lastErrorReason = (gwRes.status === 429)
             ? (errDetail ? `Gemini 429: ${errDetail}` : 'Daily AI Quota Reached (250/day)')
-            : (errDetail ? `Gateway: ${errDetail}` : `Gateway HTTP ${gwRes.status}`);
+            : (gwRes.status === 401)
+              ? 'Session expired — Sign in again in ⚙️'
+              : (errDetail ? `Gateway: ${errDetail}` : `Gateway HTTP ${gwRes.status}`);
           console.warn('[AI Gateway] Status:', gwRes.status, errDetail, 'falling back to direct/local...');
+          break;
         }
       } catch (gwErr) {
         lastErrorReason = (gwErr && gwErr.name === 'AbortError') ? 'Timeout (>12s)' : 'Gateway Error';
@@ -10916,7 +10984,8 @@ function initLearningHub() {
       const statusEl = $('hubTestAIStatus');
       if (!btn || !statusEl) return;
 
-      if (!currentUserSession || !currentUserSession.access_token) {
+      let token = await getValidAccessToken(false);
+      if (!token) {
         statusEl.innerHTML = '<span style="color:#b91c1c;">⚠️ Sign in with Google first to test AI</span>';
         return;
       }
@@ -10937,15 +11006,26 @@ function initLearningHub() {
           }
         };
 
-        const res = await fetch('https://lqllutoeidiwfxdkuezd.supabase.co/functions/v1/rasari-ai-gateway', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'apikey': SUPABASE_ANON_KEY,
-            'Authorization': 'Bearer ' + currentUserSession.access_token
-          },
-          body: JSON.stringify(payload)
-        });
+        let res = null;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          res = await fetch('https://lqllutoeidiwfxdkuezd.supabase.co/functions/v1/rasari-ai-gateway', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'apikey': SUPABASE_ANON_KEY,
+              'Authorization': 'Bearer ' + token
+            },
+            body: JSON.stringify(payload)
+          });
+          if (res.status === 401 && attempt === 0) {
+            const refreshed = await getValidAccessToken(true);
+            if (refreshed) {
+              token = refreshed;
+              continue;
+            }
+          }
+          break;
+        }
 
         const elapsed = Math.round(performance.now() - t0);
         const json = await res.json().catch(() => ({}));
@@ -12187,7 +12267,7 @@ function setupPWAUpdate() {
   });
 }
 
-const CURRENT_APP_VERSION = '4.2.3';
+const CURRENT_APP_VERSION = '4.2.4';
 const verBadge = $('appVersionBadge');
 if (verBadge) {
   verBadge.textContent = 'Varnacular v' + CURRENT_APP_VERSION;
